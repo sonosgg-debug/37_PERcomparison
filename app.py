@@ -472,18 +472,20 @@ if query_button or st.session_state.get("executed", False):
                 last_trade_date = row.get("최근 거래일", "")
                 holiday_tag = f"""<div style="color: #fbbf24; font-size: 0.78rem; font-weight: 600; margin-top: 3px;">⚠️ {holiday_label} ({last_trade_date})</div>""" if is_holiday and holiday_label != "정상 거래" else ""
 
+                card_html = (
+                    f'<div class="metric-card">'
+                    f'<div class="metric-title" title="{name}">{name}</div>'
+                    f'<div class="metric-val">{cur_pe:.2f} <span style="font-size: 0.85rem; font-weight: 500; color: #94A3B8;">배 (Trailing TTM)</span></div>'
+                    f'{holiday_tag}'
+                    f'<div class="metric-sub" style="margin-top: 6px;">'
+                    f'변동: <span class="{badge_class}">{sign}{chg_pct:.2f}%</span> | 평균: <span style="color: #CBD5E1;">{avg_pe:.2f}배</span><br/>'
+                    f'<span style="color: #94A3B8; font-weight: 600;">Fwd(12MF):</span> <span style="color: #34D399; font-weight: 700;">{fwd_text}</span>'
+                    f'</div>'
+                    f'</div>'
+                )
+
                 with card_cols[i]:
-                    st.markdown(f"""
-                    <div class="metric-card">
-                        <div class="metric-title" title="{name}">{name}</div>
-                        <div class="metric-val">{cur_pe:.2f} <span style="font-size: 0.85rem; font-weight: 500; color: #94A3B8;">배 (Trailing TTM)</span></div>
-                        {holiday_tag}
-                        <div class="metric-sub" style="margin-top: 6px;">
-                            변동: <span class="{badge_class}">{sign}{chg_pct:.2f}%</span> | 평균: <span style="color: #CBD5E1;">{avg_pe:.2f}배</span><br/>
-                            <span style="color: #94A3B8; font-weight: 600;">Fwd(12MF):</span> <span style="color: #34D399; font-weight: 700;">{fwd_text}</span>
-                        </div>
-                    </div>
-                    """, unsafe_allow_html=True)
+                    st.markdown(card_html, unsafe_allow_html=True)
 
             st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
 
