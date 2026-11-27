@@ -32,7 +32,10 @@ import sqlite3
 import datetime
 from pathlib import Path
 import requests
-from bs4 import BeautifulSoup
+try:
+    from bs4 import BeautifulSoup
+except Exception:
+    BeautifulSoup = None
 import pandas as pd
 import numpy as np
 import FinanceDataReader as fdr
