@@ -435,10 +435,10 @@ with st.sidebar:
 
     st.markdown("<div style='height: 18px;'></div>", unsafe_allow_html=True)
 
-    # 액션 버튼 (새로고침 & 조회)
+    # 액션 버튼 (Update & 조회)
     col_btn1, col_btn2 = st.columns(2)
     with col_btn1:
-        btn_update = st.button("🔄 새로고침", use_container_width=True, help="캐시를 초기화하고 최신 PER 데이터를 다시 수집합니다.")
+        btn_update = st.button("🔄 Update", use_container_width=True, help="캐시를 초기화하고 최신 PER 데이터를 다시 수집합니다.")
     with col_btn2:
         query_button = st.button("🔍 조회", use_container_width=True, type="primary", help="선택한 조건으로 대시보드를 새로고침합니다.")
 
