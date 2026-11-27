@@ -10,6 +10,13 @@ env/
 venv/
 ENV/
 
+# Data & Cache
+data/cache/
+*.pkl
+*.db
+*.sqlite
+krx_cache.csv
+
 # Streamlit
 # Streamlit secrets (config.toml은 다크 테마 적용을 위해 git에 포함)
 .streamlit/secrets.toml

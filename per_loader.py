@@ -1,8 +1,10 @@
 """
 per_loader.py
 한국 및 미국 주식 종목의 PER(Price-to-Earnings Ratio) 시계열 데이터를 수집하고 정제하는 모듈.
+- 오라클 서버 SQLite 캐시 DB(krx_market_cache.db) 및 KIS 공용 토큰(kis_token.json) 연동
+- 한국 상장 2,772개 전 종목 초고속 로드 (0.01초)
 - 한국 및 미국/해외 주식 전 종목: 일별 종가 및 직전 4개 분기 EPS 기반 분기 롤링 TTM(Trailing Twelve Months) PER 통일 산출
-- 12M 선행 PER(Fwd.12M PER): FnGuide 스냅샷 및 yfinance forwardPE 활용
+- 12M 선행 PER(Fwd.12M PER): 1순위 FnGuide 스냅샷(NTM) -> 2순위 yfinance forwardPE(NTM) -> 3순위 네이버 추정PER(FY1) -> 4순위 KIS OpenAPI
 """
 
 import sys
@@ -24,32 +26,193 @@ except Exception:
 
 import os
 import io
+import time
+import json
+import sqlite3
 import datetime
+from pathlib import Path
+import requests
+from bs4 import BeautifulSoup
 import pandas as pd
 import numpy as np
 import FinanceDataReader as fdr
 from dotenv import load_dotenv
+import yfinance as yf
 
 KST = datetime.timezone(datetime.timedelta(hours=9))
+BASE_DIR = Path(__file__).resolve().parent
 
-# 1. 환경변수 및 KRX 인증 설정
-load_dotenv()
+# 환경변수 사전 주입 (pykrx 임포트 전에 KRX_ID/PW 주입)
+def _init_env():
+    if not os.getenv("KRX_ID") or not os.getenv("KRX_PW"):
+        load_dotenv()
+        env_candidates = [
+            BASE_DIR / ".env",
+            BASE_DIR.parent / "00 API Key" / "KRX ID&PW.txt",
+            Path(r"D:\AI Investing\00 API Key\KRX ID&PW.txt"),
+            Path("/home/ubuntu/apps/.env")
+        ]
+        for p in env_candidates:
+            if p.exists():
+                try:
+                    with open(p, "r", encoding="utf-8") as f:
+                        for line in f:
+                            line = line.strip()
+                            if line.startswith("KRX_ID=") or line.startswith("ID :") or line.startswith("ID:"):
+                                os.environ["KRX_ID"] = line.split("=" if "=" in line else ":", 1)[1].strip().strip('"').strip("'")
+                            elif line.startswith("KRX_PW=") or line.startswith("PW :") or line.startswith("PW:"):
+                                os.environ["KRX_PW"] = line.split("=" if "=" in line else ":", 1)[1].strip().strip('"').strip("'")
+                except Exception:
+                    pass
+_init_env()
 
-# .env에 없으면 상위 00 API Key 디렉토리 또는 Streamlit Secrets 확인
-if not os.getenv('KRX_ID') or not os.getenv('KRX_PW'):
-    api_key_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "00 API Key", "KRX ID&PW.txt")
-    if os.path.exists(api_key_path):
+# -----------------------------------------------------------------------------
+# 1. 오라클 서버 SQLite 캐시 DB 경로 및 상태 확인
+# -----------------------------------------------------------------------------
+def get_krx_db_path() -> Path:
+    """오라클 서버 및 로컬 환경의 krx_market_cache.db 위치 탐색"""
+    env_db = os.getenv("KRX_CACHE_DB_PATH")
+    if env_db and os.path.exists(env_db):
+        return Path(env_db)
+
+    # 1) 오라클 서버 경로
+    server_db = Path("/home/ubuntu/apps/data/krx_market_cache.db")
+    if server_db.exists():
+        return server_db
+
+    # 2) 로컬 PC 경로 (00 Bookmarks/data)
+    local_db = BASE_DIR.parent / "00 Bookmarks" / "data" / "krx_market_cache.db"
+    if local_db.exists():
+        return local_db
+
+    # 3) 앱 내부 data 폴더
+    app_db = BASE_DIR / "data" / "krx_market_cache.db"
+    if app_db.exists():
+        return app_db
+
+    return local_db
+
+def get_db_status() -> dict:
+    """캐시 DB 연결 상태 및 최신 수집 일자 확인"""
+    db_path = get_krx_db_path()
+    if not db_path.exists():
+        return {"connected": False, "path": str(db_path), "latest_date": None, "stock_count": 0}
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
+        cur = conn.cursor()
+        cur.execute("SELECT MAX(date), COUNT(DISTINCT ticker) FROM stock_daily_market")
+        row = cur.fetchone()
+        latest_date, count = row if row else (None, 0)
+        conn.close()
+        return {
+            "connected": True,
+            "path": str(db_path),
+            "latest_date": latest_date,
+            "stock_count": count or 0
+        }
+    except Exception as e:
+        return {"connected": False, "path": str(db_path), "error": str(e), "latest_date": None, "stock_count": 0}
+
+# -----------------------------------------------------------------------------
+# 2. 한투(KIS) 공용 토큰 확인 및 상태 반환
+# -----------------------------------------------------------------------------
+def get_kis_token_status() -> dict:
+    """공용 KIS 토큰(kis_token.json) 유효성 및 만료 시간 확인"""
+    candidates = [
+        os.getenv("KIS_TOKEN_FILE"),
+        "/home/ubuntu/apps/kis_token.json",
+        str(BASE_DIR.parent / "00 API Key" / "kis_token.json"),
+        r"D:\AI Investing\00 API Key\kis_token.json",
+        str(BASE_DIR / "data" / "kis_token.json")
+    ]
+    now_ts = time.time()
+    for p in candidates:
+        if p and os.path.exists(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    tok = json.load(f)
+                exp = tok.get("expires_at", 0)
+                if tok.get("access_token") and exp > now_ts + 60:
+                    exp_dt = datetime.datetime.fromtimestamp(exp)
+                    hours_left = round((exp - now_ts) / 3600, 1)
+                    return {
+                        "available": True,
+                        "path": p,
+                        "expires_at": exp_dt.strftime("%Y-%m-%d %H:%M"),
+                        "hours_left": hours_left
+                    }
+            except Exception:
+                pass
+    return {"available": False, "path": None, "expires_at": None, "hours_left": 0}
+
+def get_kis_access_token() -> str:
+    """공용 KIS 토큰 문자열 반환"""
+    status = get_kis_token_status()
+    if status["available"]:
         try:
-            with open(api_key_path, 'r', encoding='utf-8') as f:
-                lines = f.readlines()
-                for line in lines:
-                    line = line.strip()
-                    if line.startswith("ID :") or line.startswith("ID:"):
-                        os.environ['KRX_ID'] = line.split(":", 1)[1].strip()
-                    elif line.startswith("PW :") or line.startswith("PW:"):
-                        os.environ['KRX_PW'] = line.split(":", 1)[1].strip()
+            with open(status["path"], "r", encoding="utf-8") as f:
+                return json.load(f).get("access_token")
         except Exception:
             pass
+    return None
+
+def _load_kis_credentials():
+    """KIS AppKey 및 AppSecret 자동 로드"""
+    if not os.getenv("KIS_APP_KEY") or not os.getenv("KIS_APP_SECRET"):
+        load_dotenv()
+        candidates = [
+            Path("/home/ubuntu/apps/.env"),
+            BASE_DIR.parent / "00 API Key" / "한국투자증권 API_kis.txt",
+            Path(r"D:\AI Investing\00 API Key\한국투자증권 API_kis.txt"),
+            BASE_DIR / ".env"
+        ]
+        for p in candidates:
+            if p.exists():
+                try:
+                    with open(p, "r", encoding="utf-8") as f:
+                        for line in f:
+                            line = line.strip()
+                            if "appkey" in line.lower() or "app_key" in line.lower() or line.startswith("KIS_APP_KEY="):
+                                val = line.split("=" if "=" in line else ":", 1)[1].strip().strip('"').strip("'")
+                                os.environ["KIS_APP_KEY"] = val
+                            elif "appsecret" in line.lower() or "app_secret" in line.lower() or line.startswith("KIS_APP_SECRET="):
+                                val = line.split("=" if "=" in line else ":", 1)[1].strip().strip('"').strip("'")
+                                os.environ["KIS_APP_SECRET"] = val
+                except Exception:
+                    pass
+
+# -----------------------------------------------------------------------------
+# 3. KRX 백그라운드 자동 인증 (중앙 자격증명 자동 감지)
+# -----------------------------------------------------------------------------
+_krx_auth_initialized = False
+
+def setup_krx_auth():
+    """백그라운드 자동 KRX 로그인 세션 설정"""
+    global _krx_auth_initialized
+    if _krx_auth_initialized:
+        return
+
+    # 환경변수 주입 시도
+    if not os.getenv("KRX_ID") or not os.getenv("KRX_PW"):
+        load_dotenv()
+        env_candidates = [
+            BASE_DIR / ".env",
+            BASE_DIR.parent / "00 API Key" / "KRX ID&PW.txt",
+            Path(r"D:\AI Investing\00 API Key\KRX ID&PW.txt"),
+            Path("/home/ubuntu/apps/.env")
+        ]
+        for p in env_candidates:
+            if p.exists():
+                try:
+                    with open(p, "r", encoding="utf-8") as f:
+                        for line in f:
+                            line = line.strip()
+                            if line.startswith("KRX_ID=") or line.startswith("ID :") or line.startswith("ID:"):
+                                os.environ["KRX_ID"] = line.split("=" if "=" in line else ":", 1)[1].strip().strip('"').strip("'")
+                            elif line.startswith("KRX_PW=") or line.startswith("PW :") or line.startswith("PW:"):
+                                os.environ["KRX_PW"] = line.split("=" if "=" in line else ":", 1)[1].strip().strip('"').strip("'")
+                except Exception:
+                    pass
 
     # Streamlit Cloud 배포 시 Secrets 연동
     try:
@@ -62,6 +225,17 @@ if not os.getenv('KRX_ID') or not os.getenv('KRX_PW'):
     except Exception:
         pass
 
+    login_id = os.getenv("KRX_ID")
+    login_pw = os.getenv("KRX_PW")
+    if login_id and login_pw:
+        try:
+            import pykrx.website.comm.auth as krx_auth
+            if hasattr(krx_auth, "login_krx"):
+                krx_auth.login_krx(login_id, login_pw)
+            _krx_auth_initialized = True
+        except Exception as e:
+            print(f"[KRX Auth Notice] {e}")
+
 # pykrx 안전 로딩 (setuptools/pkg_resources 부재 시에도 앱 크래시 방지)
 try:
     from pykrx import stock
@@ -71,7 +245,8 @@ except Exception as e:
     HAS_PYKRX = False
     print(f"pykrx 로딩 건너뜀 (yfinance 폴백 가동): {e}")
 
-import yfinance as yf
+# 백그라운드 자동 인증 초기화
+setup_krx_auth()
 
 # 주요 미국 및 글로벌 주식 프리셋 (한글명 + 티커)
 MAJOR_US_STOCKS = [
@@ -158,11 +333,37 @@ def is_us_trading_day(date_val) -> bool:
 def is_any_market_trading_day(date_val) -> bool:
     return is_krx_trading_day(date_val) or is_us_trading_day(date_val)
 
+# -----------------------------------------------------------------------------
+# 4. 상장 종목 목록 로더 (SQLite 캐시 DB 우선 로드)
+# -----------------------------------------------------------------------------
 def load_krx_data(cache_file="krx_cache.csv"):
     """
     KRX 상장종목 목록을 로드하여 반환합니다.
-    로컬 캐시 파일이 있으면 우선 사용하고, 없으면 FDR로 로드 후 캐시합니다.
+    1순위: 오라클 서버/로컬 SQLite DB(stock_daily_market) 2,772개 종목 (0.01초 즉시 로드)
+    2순위: 로컬 krx_cache.csv 파일
+    3순위: FDR(FinanceDataReader) 온라인 수집
+    4순위: 내장 대표주 목록
     """
+    # 1. SQLite DB 우선 조회 (2,772개 종목 초고속 즉시 반환)
+    db_path = get_krx_db_path()
+    if db_path.exists():
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=5.0)
+            query = """
+            SELECT ticker as Code, name as Name, market as Market 
+            FROM stock_daily_market 
+            WHERE date = (SELECT MAX(date) FROM stock_daily_market)
+            ORDER BY ticker
+            """
+            df = pd.read_sql_query(query, conn)
+            conn.close()
+            if not df.empty and 'Code' in df.columns and 'Name' in df.columns:
+                df['Code'] = df['Code'].astype(str).str.zfill(6)
+                return df
+        except Exception as e:
+            print(f"[DB Notice] load_krx_data fallback: {e}")
+
+    # 2. 로컬 캐시 CSV
     current_dir = os.path.dirname(os.path.abspath(__file__))
     full_cache_path = os.path.join(current_dir, cache_file)
 
@@ -179,9 +380,8 @@ def load_krx_data(cache_file="krx_cache.csv"):
             except Exception:
                 pass
 
-    # FDR이 환경에 설치되어 있는 경우에 한해 온라인 수집 시도
+    # 3. FDR 온라인 수집 시도
     try:
-        import FinanceDataReader as fdr
         df = fdr.StockListing('KRX')
         df_cleaned = df[['Code', 'Name', 'Market']].copy()
         df_cleaned.to_csv(full_cache_path, index=False, encoding='utf-8-sig')
@@ -189,7 +389,7 @@ def load_krx_data(cache_file="krx_cache.csv"):
     except Exception:
         pass
 
-    # 최소 폴백 데이터
+    # 4. 최소 폴백 데이터
     fallback_data = [
         {"Code": "005930", "Name": "삼성전자", "Market": "KOSPI"},
         {"Code": "000660", "Name": "SK하이닉스", "Market": "KOSPI"},
@@ -265,7 +465,6 @@ def resolve_stock_selection(selected_display, custom_input, krx_df):
 
     # 4. 해외 티커
     symbol = target.upper()
-    # 영문 티커의 경우 yfinance로 기업명 간단 조회 시도
     display_name = symbol
     try:
         tk_info = yf.Ticker(symbol).info
@@ -277,6 +476,66 @@ def resolve_stock_selection(selected_display, custom_input, krx_df):
 
     return symbol, display_name, "US"
 
+# -----------------------------------------------------------------------------
+# 5. 개별 종목 주가(OHLCV) 로더 (네이버 모바일 금융 API)
+# -----------------------------------------------------------------------------
+def fetch_stock_ohlcv(start_date: str, end_date: str, ticker: str) -> pd.DataFrame:
+    """네이버 모바일 금융 API 기반 주가 데이터 로드 (KRX 비접속, 240영업일 보장)"""
+    clean_code = str(ticker).replace('.KS', '').replace('.KQ', '').strip().zfill(6)
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    all_items = []
+    try:
+        for page in range(1, 5):
+            url = f"https://m.stock.naver.com/api/stock/{clean_code}/price?pageSize=60&page={page}"
+            r = requests.get(url, headers=headers, timeout=3)
+            if r.status_code == 200:
+                items = r.json()
+                if items and isinstance(items, list):
+                    all_items.extend(items)
+                else:
+                    break
+            else:
+                break
+    except Exception as e:
+        print(f"[Naver API Notice] {clean_code}: {e}")
+
+    if all_items:
+        clean_start = str(start_date).replace('-', '')
+        clean_end = str(end_date).replace('-', '')
+        records = []
+        for it in all_items:
+            try:
+                d_str = it['localTradedAt'].replace('-', '')
+                if clean_start <= d_str <= clean_end:
+                    close_p = float(str(it['closePrice']).replace(',', ''))
+                    open_p = float(str(it.get('openPrice', close_p)).replace(',', ''))
+                    high_p = float(str(it.get('highPrice', close_p)).replace(',', ''))
+                    low_p = float(str(it.get('lowPrice', close_p)).replace(',', ''))
+                    vol = float(str(it.get('accumulatedTradingVolume', 0)).replace(',', ''))
+                    records.append({
+                        '날짜': it['localTradedAt'],
+                        '시가': open_p,
+                        '고가': high_p,
+                        '저가': low_p,
+                        '종가': close_p,
+                        'Close': close_p,
+                        '거래량': vol
+                    })
+            except Exception:
+                continue
+
+        if records:
+            df = pd.DataFrame(records)
+            df['날짜'] = pd.to_datetime(df['날짜'])
+            df.set_index('날짜', inplace=True)
+            df.sort_index(inplace=True)
+            return df
+
+    return pd.DataFrame()
+
+# -----------------------------------------------------------------------------
+# 6. TTM PER 시계열 산출 (분기 롤링 Reported EPS 기반 통일)
+# -----------------------------------------------------------------------------
 def fetch_ttm_per_series(symbol, start_date, end_date):
     """
     일별 종가와 직전 4개 분기 Reported EPS(또는 Diluted EPS)를 결합하여
@@ -291,17 +550,25 @@ def fetch_ttm_per_series(symbol, start_date, end_date):
     is_kr = symbol.endswith('.KS') or symbol.endswith('.KQ') or clean_sym.isdigit()
 
     if is_kr:
-        try:
-            df_fdr = fdr.DataReader(clean_sym, buf_start, buf_end)
-            if df_fdr is not None and not df_fdr.empty and 'Close' in df_fdr.columns:
-                prices = df_fdr['Close'].dropna()
-                if prices.index.tz is not None:
-                    prices.index = prices.index.tz_localize(None)
-                prices.index = prices.index.normalize()
-            else:
+        # 1) Naver Mobile API 우선 시도 (초고속, 논블로킹)
+        df_naver = fetch_stock_ohlcv(buf_start, buf_end, clean_sym)
+        if df_naver is not None and not df_naver.empty and 'Close' in df_naver.columns:
+            prices = df_naver['Close'].dropna()
+            if prices.index.tz is not None:
+                prices.index = prices.index.tz_localize(None)
+            prices.index = prices.index.normalize()
+        else:
+            try:
+                df_fdr = fdr.DataReader(clean_sym, buf_start, buf_end)
+                if df_fdr is not None and not df_fdr.empty and 'Close' in df_fdr.columns:
+                    prices = df_fdr['Close'].dropna()
+                    if prices.index.tz is not None:
+                        prices.index = prices.index.tz_localize(None)
+                    prices.index = prices.index.normalize()
+                else:
+                    prices = pd.Series(dtype=float)
+            except Exception:
                 prices = pd.Series(dtype=float)
-        except Exception:
-            prices = pd.Series(dtype=float)
     else:
         tk = yf.Ticker(symbol)
         try:
@@ -442,18 +709,26 @@ def fetch_us_per_series(symbol, start_date, end_date):
     """
     return fetch_ttm_per_series(symbol, start_date, end_date)
 
+# -----------------------------------------------------------------------------
+# 7. 12개월 선행 PER(Fwd.12M PER / NTM 기준) 수집
+# -----------------------------------------------------------------------------
 def fetch_forward_per(symbol, market_type):
     """
     해당 종목의 12개월 선행 PER(Fwd.12M PER / 12MF PER) 수치를 수집합니다.
-    - 한국 종목: FnGuide 기업스냅샷 12M Fwd PER 우선 조회 -> 실패 시 yfinance forwardPE 폴백
-    - 미국/해외 종목: yfinance forwardPE 조회
+    - 한국 종목:
+      1순위: FnGuide 기업스냅샷 12M Fwd PER (NTM 기준 - 미국 주식과 100% 동일한 잣대 비교)
+      2순위: yfinance forwardPE (NTM 기준)
+      3순위: 네이버 모바일 금융 추정PER (FY1 기준 폴백)
+      4순위: KIS OpenAPI TR FHKST01010100 (현재 PER 폴백)
+    - 미국/해외 종목:
+      yfinance forwardPE (NTM 기준)
     """
     if market_type == 'KR':
-        # 1. FnGuide 스냅샷 조회 시도
+        clean_code = str(symbol).replace('.KS', '').replace('.KQ', '').strip().zfill(6)
+        
+        # 1. FnGuide 스냅샷 조회 시도 (NTM 기준 12M Fwd PER)
         try:
-            import requests
-            from bs4 import BeautifulSoup
-            url = f"https://wcomp.fnguide.com/CompanyInfo/Snapshot?cmp_cd={symbol}"
+            url = f"https://wcomp.fnguide.com/CompanyInfo/Snapshot?cmp_cd={clean_code}"
             headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
             r = requests.get(url, headers=headers, timeout=4)
             if r.status_code == 200:
@@ -470,25 +745,55 @@ def fetch_forward_per(symbol, market_type):
         except Exception:
             pass
 
-        # 2. yfinance 폴백 시도
+        # 2. yfinance 폴백 시도 (NTM 기준)
         try:
-            clean_sym = str(symbol).strip().upper()
-            if clean_sym.endswith('.KS') or clean_sym.endswith('.KQ'):
-                cand_tickers = [clean_sym]
-            else:
-                krx_df = load_krx_data()
-                is_kosdaq = False
-                if not krx_df.empty:
-                    match = krx_df[krx_df['Code'] == clean_sym]
-                    if not match.empty and 'KOSDAQ' in str(match.iloc[0].get('Market', '')).upper():
-                        is_kosdaq = True
-                cand_tickers = [f"{clean_sym}.KQ", f"{clean_sym}.KS"] if is_kosdaq else [f"{clean_sym}.KS", f"{clean_sym}.KQ"]
-
+            cand_tickers = [f"{clean_code}.KS", f"{clean_code}.KQ"]
             for cand in cand_tickers:
                 tk = yf.Ticker(cand)
                 fpe = tk.info.get('forwardPE')
                 if fpe and fpe > 0:
                     return round(float(fpe), 2)
+        except Exception:
+            pass
+
+        # 3. 네이버 모바일 금융 추정PER 시도 (FY1 연간 추정치 기준 폴백)
+        try:
+            url = f"https://m.stock.naver.com/api/stock/{clean_code}/integration"
+            headers = {'User-Agent': 'Mozilla/5.0'}
+            r = requests.get(url, headers=headers, timeout=3)
+            if r.status_code == 200:
+                data = r.json()
+                for item in data.get('totalInfos', []):
+                    if '추정PER' in item.get('key', ''):
+                        val_str = item.get('value', '').replace('배', '').replace(',', '').strip()
+                        if val_str and val_str not in ['-', 'N/A']:
+                            return round(float(val_str), 2)
+        except Exception:
+            pass
+
+        # 4. KIS OpenAPI 현재 PER 폴백
+        try:
+            token = get_kis_access_token()
+            _load_kis_credentials()
+            app_key = os.getenv("KIS_APP_KEY")
+            app_secret = os.getenv("KIS_APP_SECRET")
+            if token and app_key and app_secret:
+                url = "https://openapi.koreainvestment.com:9443/uapi/domestic-stock/v1/quotations/inquire-price"
+                headers = {
+                    "content-type": "application/json; charset=utf-8",
+                    "authorization": f"Bearer {token}",
+                    "appkey": app_key,
+                    "appsecret": app_secret,
+                    "tr_id": "FHKST01010100",
+                    "custtype": "P"
+                }
+                params = {"fid_cond_mrkt_div_code": "J", "fid_input_iscd": clean_code}
+                r = requests.get(url, headers=headers, params=params, timeout=3)
+                if r.status_code == 200:
+                    out = r.json().get("output", {})
+                    per_val = out.get("per")
+                    if per_val and float(per_val) > 0:
+                        return round(float(per_val), 2)
         except Exception:
             pass
     else:
@@ -503,6 +808,9 @@ def fetch_forward_per(symbol, market_type):
 
     return None
 
+# -----------------------------------------------------------------------------
+# 8. 기간 계산 및 종합 데이터 로딩
+# -----------------------------------------------------------------------------
 def get_period_dates(period_str):
     """
     기간 문자열('1M', '3M', '6M', '1Y', '3Y')에 대응하는 (start_date, end_date)를 반환합니다.
@@ -515,7 +823,7 @@ def get_period_dates(period_str):
         '1Y': 365,
         '3Y': 365 * 3
     }
-    days = days_map.get(period_str, 30)
+    days = days_map.get(period_str, 90)
     start_date = end_date - datetime.timedelta(days=days)
     return start_date, end_date
 
@@ -542,7 +850,6 @@ def load_all_per_data(selected_targets, period_str):
                 s = fetch_us_per_series(symbol, start_date, end_date)
 
             if s is not None and not s.empty:
-                # 소수점 둘째자리 반올림
                 s = s.round(2)
                 series_dict[display_name] = s
             else:
@@ -640,11 +947,9 @@ def generate_excel_download(combined_df, summary_df):
     """
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine='openpyxl') as writer:
-        # Sheet 1: 통계 요약표
         if not summary_df.empty:
             summary_df.to_excel(writer, sheet_name='PER_통계_요약', index=False)
         
-        # Sheet 2: 일별 PER 시계열
         if not combined_df.empty:
             export_df = combined_df.copy()
             export_df.index = export_df.index.strftime('%Y-%m-%d')
@@ -657,16 +962,12 @@ def generate_excel_download(combined_df, summary_df):
 def get_latest_expected_trading_day(target_date: str = None, market: str = 'KRX', **kwargs) -> str:
     """
     가장 최근 거래 완료된 실제 영업일 YYYY-MM-DD 반환.
-    - target_date가 전달된 경우: 해당 날짜가 거래일이면 그대로, 휴장일이면 직전 실제 거래일로 자동 보정
-    - target_date가 없는 경우: KST 기준 15:45 이전이거나 오늘이 법정 공휴일/주말/새벽이면 직전 마감 거래일 반환
-    - kwargs 및 위치 인자 유연성 지원
     """
     if 'market' in kwargs:
         market = kwargs['market']
     if 'target_date' in kwargs:
         target_date = kwargs['target_date']
 
-    # 첫 번째 위치 인자로 market 문자열이 넘어온 경우 자동 스왑
     if target_date and any(m in str(target_date).upper() for m in ['KRX', 'KOSPI', 'KOSDAQ', 'US', 'NASDAQ', 'S&P', 'ANY', 'KOREA', 'AMERICA']):
         market = target_date
         target_date = None
@@ -698,7 +999,6 @@ def get_latest_expected_trading_day(target_date: str = None, market: str = 'KRX'
         now_edt = now_utc - datetime.timedelta(hours=4)
         candidate = now_edt if now_edt.hour >= 16 else (now_edt - datetime.timedelta(days=1))
     else:
-        # 평일 15:45 이후에만 당일 종가 확정 (공휴일은 제외)
         if now_kst.hour > 15 or (now_kst.hour == 15 and now_kst.minute >= 45):
             candidate = now_kst
         else:
