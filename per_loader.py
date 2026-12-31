@@ -45,28 +45,10 @@ import yfinance as yf
 KST = datetime.timezone(datetime.timedelta(hours=9))
 BASE_DIR = Path(__file__).resolve().parent
 
-# 환경변수 사전 주입 (pykrx 임포트 전에 KRX_ID/PW 주입)
+# KRX 비로그인 기본 모드 (2026.12.25 KRX 통계 화면 비로그인 개방 반영)
 def _init_env():
-    if not os.getenv("KRX_ID") or not os.getenv("KRX_PW"):
-        load_dotenv()
-        env_candidates = [
-            BASE_DIR / ".env",
-            BASE_DIR.parent / "00 API Key" / "KRX ID&PW.txt",
-            Path(r"D:\AI Investing\00 API Key\KRX ID&PW.txt"),
-            Path("/home/ubuntu/apps/.env")
-        ]
-        for p in env_candidates:
-            if p.exists():
-                try:
-                    with open(p, "r", encoding="utf-8") as f:
-                        for line in f:
-                            line = line.strip()
-                            if line.startswith("KRX_ID=") or line.startswith("ID :") or line.startswith("ID:"):
-                                os.environ["KRX_ID"] = line.split("=" if "=" in line else ":", 1)[1].strip().strip('"').strip("'")
-                            elif line.startswith("KRX_PW=") or line.startswith("PW :") or line.startswith("PW:"):
-                                os.environ["KRX_PW"] = line.split("=" if "=" in line else ":", 1)[1].strip().strip('"').strip("'")
-                except Exception:
-                    pass
+    os.environ.pop("KRX_ID", None)
+    os.environ.pop("KRX_PW", None)
 _init_env()
 
 # -----------------------------------------------------------------------------
@@ -83,17 +65,18 @@ def get_krx_db_path() -> Path:
     if server_db.exists():
         return server_db
 
-    # 2) 로컬 PC 경로 (00 Bookmarks/data)
-    local_db = BASE_DIR.parent / "00 Bookmarks" / "data" / "krx_market_cache.db"
-    if local_db.exists():
-        return local_db
+    # 2) 로컬 PC 경로 (00 InvestingHub / 00 Bookmarks)
+    for hub_name in ("00 InvestingHub", "00 Bookmarks"):
+        local_db = BASE_DIR.parent / hub_name / "data" / "krx_market_cache.db"
+        if local_db.exists():
+            return local_db
 
     # 3) 앱 내부 data 폴더
     app_db = BASE_DIR / "data" / "krx_market_cache.db"
     if app_db.exists():
         return app_db
 
-    return local_db
+    return BASE_DIR.parent / "00 InvestingHub" / "data" / "krx_market_cache.db"
 
 def get_db_status() -> dict:
     """캐시 DB 연결 상태 및 최신 수집 일자 확인"""
@@ -185,59 +168,14 @@ def _load_kis_credentials():
                     pass
 
 # -----------------------------------------------------------------------------
-# 3. KRX 백그라운드 자동 인증 (중앙 자격증명 자동 감지)
+# 3. KRX 비로그인 기본 모드 (2026.12.25 KRX 통계 화면 비로그인 개방 반영)
 # -----------------------------------------------------------------------------
-_krx_auth_initialized = False
+_krx_auth_initialized = True
 
 def setup_krx_auth():
-    """백그라운드 자동 KRX 로그인 세션 설정"""
-    global _krx_auth_initialized
-    if _krx_auth_initialized:
-        return
-
-    # 환경변수 주입 시도
-    if not os.getenv("KRX_ID") or not os.getenv("KRX_PW"):
-        load_dotenv()
-        env_candidates = [
-            BASE_DIR / ".env",
-            BASE_DIR.parent / "00 API Key" / "KRX ID&PW.txt",
-            Path(r"D:\AI Investing\00 API Key\KRX ID&PW.txt"),
-            Path("/home/ubuntu/apps/.env")
-        ]
-        for p in env_candidates:
-            if p.exists():
-                try:
-                    with open(p, "r", encoding="utf-8") as f:
-                        for line in f:
-                            line = line.strip()
-                            if line.startswith("KRX_ID=") or line.startswith("ID :") or line.startswith("ID:"):
-                                os.environ["KRX_ID"] = line.split("=" if "=" in line else ":", 1)[1].strip().strip('"').strip("'")
-                            elif line.startswith("KRX_PW=") or line.startswith("PW :") or line.startswith("PW:"):
-                                os.environ["KRX_PW"] = line.split("=" if "=" in line else ":", 1)[1].strip().strip('"').strip("'")
-                except Exception:
-                    pass
-
-    # Streamlit Cloud 배포 시 Secrets 연동
-    try:
-        import streamlit as st
-        if hasattr(st, 'secrets'):
-            if 'KRX_ID' in st.secrets and not os.getenv('KRX_ID'):
-                os.environ['KRX_ID'] = str(st.secrets['KRX_ID'])
-            if 'KRX_PW' in st.secrets and not os.getenv('KRX_PW'):
-                os.environ['KRX_PW'] = str(st.secrets['KRX_PW'])
-    except Exception:
-        pass
-
-    login_id = os.getenv("KRX_ID")
-    login_pw = os.getenv("KRX_PW")
-    if login_id and login_pw:
-        try:
-            import pykrx.website.comm.auth as krx_auth
-            if hasattr(krx_auth, "login_krx"):
-                krx_auth.login_krx(login_id, login_pw)
-            _krx_auth_initialized = True
-        except Exception as e:
-            print(f"[KRX Auth Notice] {e}")
+    """비로그인 기본 모드: 잔존 KRX_ID/KRX_PW 환경변수를 제거하여 불필요한 로그인 요청을 차단합니다."""
+    os.environ.pop("KRX_ID", None)
+    os.environ.pop("KRX_PW", None)
 
 # pykrx 안전 로딩 (setuptools/pkg_resources 부재 시에도 앱 크래시 방지)
 try:
